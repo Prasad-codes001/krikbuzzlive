@@ -1,0 +1,49 @@
+﻿# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+dist/
+.tox/
+.nox/
+.pyright/
+
+# Node / frontend build
+node_modules/
+frontend/build/
+
+# Secrets
+.env
+.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local databases / logs
+backend/*.db
+backend/*.db-*
+*.sqlite3
+*.sqlite
+*.db
+*.db-*
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Editor / local artifacts
+.vscode/
+.idea/
+Screenshots/
+Git files/
+.DS_Store
+Thumbs.db

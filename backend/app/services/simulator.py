@@ -422,7 +422,7 @@ class SimulatorService:
             try:
                 result = await self.produce_ball(match_id, from_loop=True)
             except Exception as exc:
-                logger.warning("Simulator loop error for %s: %s", match_id, type(exc).__name__)
+                logger.warning("Simulator loop error for %s: %s: %s", match_id, type(exc).__name__, str(exc)[:300])
                 await asyncio.sleep(1.0)
                 continue
             if result.get("skipped"):

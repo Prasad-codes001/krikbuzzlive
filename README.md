@@ -259,10 +259,12 @@ $env:CI="true"; npm run build   # Result: Compiled successfully (main.245d9f30.j
 
 ## AI Usage Log
 
-| Tool / Model | Role in Development |
-| :--- | :--- |
-| **Antigravity / AI Coding Assistant** | End-to-end requirements audit, diagnosing WebSocket manager/schema drift/scoreboard sync bugs, optimizing AI rate-limit handling (`AutoFallbackProvider`, cooldowns, pacing), deployment configuration (`vercel.json`, `.python-version`, Postgres URL normalization), and writing `ARCHITECTURE.md` / `README.md`. |
-| **Groq (`qwen/qwen3.8-27b`) & Google Gemini (`gemini-3.5-flash-lite`)** | Runtime LLM providers powering async ball-by-ball commentary, Ask Match grounded Q&A, innings summaries, and fan chat moderation. |
+| AI Tool | Purpose | Usage |
+| :--- | :--- | :--- |
+| **ChatGPT (OpenAI)** | Planning, architecture, debugging, and technical guidance | Used to clarify requirements, discuss system design, troubleshoot implementation issues, review real-time synchronization concepts, and prepare project documentation and testing strategies. |
+| **OpenCode** | AI-assisted coding and implementation | Used to inspect the codebase, implement and modify frontend/backend functionality, resolve bugs, assist with testing, and improve code according to the project requirements. |
+| **Antigravity / AI Coding Assistant** | Audit, debugging, deployment prep, and documentation | End-to-end requirements audit, diagnosing WebSocket manager/schema drift/scoreboard sync bugs, optimizing AI rate-limit handling (`AutoFallbackProvider`, cooldowns, pacing), deployment configuration (`vercel.json`, `.python-version`, Postgres URL normalization), and writing `ARCHITECTURE.md` / `README.md`. |
+| **Groq (`qwen/qwen3.8-27b`) & Google Gemini (`gemini-3.5-flash-lite`)** | Runtime LLM features | Powering async ball-by-ball commentary, Ask Match grounded Q&A, innings summaries, and fan chat moderation. |
 
 All generated code and fixes were inspected against the repository and verified with the backend `pytest` suite (`80 passed, 3 skipped`), frontend `tsc --noEmit` (`0` errors), and production build checks.
 

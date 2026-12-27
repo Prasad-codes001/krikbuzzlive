@@ -270,6 +270,53 @@ All generated code and fixes were inspected against the repository and verified 
 
 ---
 
+## Architecture Diagrams
+
+### System Architecture
+![Krikbuzz Live System Architecture](docs/system-architecture.jpg)
+
+### Real-Time Ball Processing Flow
+![Real-Time Ball Processing Flow](docs/realtime-ball-processing.jpg)
+
+---
+
 ## Screenshots
 
-*(Add application screenshots to a `Screenshots/` directory and link them here — e.g., Match Centre live scoreboard, Scorecard tab, Predictions & Leaderboard, Fan Chat, Ask Match AI, and Admin Simulator Console.)*
+Save your UI screenshots inside the [`Screenshots/`](Screenshots/) folder using the filenames below so they render automatically here on GitHub:
+
+- **Matches Home:** `Screenshots/matches.png`
+- **Live Match Centre & Commentary:** `Screenshots/match-centre.png`
+- **Scorecard Tab:** `Screenshots/scorecard.png`
+- **Predictions & Leaderboard:** `Screenshots/predictions-leaderboard.png`
+- **Fan Chat (Moderation & Rate Limit):** `Screenshots/fan-chat.png`
+- **Ask Match AI (Grounded Q&A & Voice):** `Screenshots/ask-match-ai.png`
+- **Admin Simulator Console:** `Screenshots/admin-console.png`
+- **Mobile View:** `Screenshots/mobile-view.png`
+
+*(Uncomment each line below after placing the corresponding PNG file in `Screenshots/`.)*
+
+<!--
+### Matches Home
+![Matches Home](Screenshots/matches.png)
+
+### Live Match Centre & Commentary
+![Live Match Centre](Screenshots/match-centre.png)
+
+### Scorecard
+![Scorecard](Screenshots/scorecard.png)
+
+### Predictions & Leaderboard
+![Predictions and Leaderboard](Screenshots/predictions-leaderboard.png)
+
+### Fan Chat
+![Fan Chat](Screenshots/fan-chat.png)
+
+### Ask Match AI
+![Ask Match AI](Screenshots/ask-match-ai.png)
+
+### Admin Simulator Console
+![Admin Simulator Console](Screenshots/admin-console.png)
+
+### Mobile View
+![Mobile View](Screenshots/mobile-view.png)
+-->

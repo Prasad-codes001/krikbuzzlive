@@ -43,7 +43,6 @@ pnpm-debug.log*
 # Editor / local artifacts
 .vscode/
 .idea/
-Screenshots/
 Git files/
 .DS_Store
 Thumbs.db

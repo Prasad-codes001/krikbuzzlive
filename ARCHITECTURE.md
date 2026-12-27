@@ -6,6 +6,8 @@ This document describes the system architecture, data model, real-time event and
 
 ## 1. System Overview
 
+![Krikbuzz Live System Architecture](docs/system-architecture.jpg)
+
 Krikbuzz Live separates a stateless React SPA (deployed on **Vercel**) from a FastAPI + SQLAlchemy backend (deployed on **Render** with **PostgreSQL**), with optional **Redis Pub/Sub** for multi-instance WebSocket fan-out and real LLM providers (**Groq** primary, **Google Gemini** fallback, **OpenRouter** optional).
 
 ```mermaid
@@ -192,6 +194,8 @@ Totals, overs, extras breakdown, batting/bowling figures, fall of wickets, CRR, 
 ---
 
 ## 3. Real-Time Event & Reconnect Replay Flow
+
+![Real-Time Ball Processing Flow](docs/realtime-ball-processing.jpg)
 
 To guarantee **zero missed deliveries, zero duplicates, and strict ascending `seq` ordering** during reconnects:
 

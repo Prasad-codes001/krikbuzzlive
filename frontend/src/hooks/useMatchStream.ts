@@ -96,12 +96,89 @@ export function useMatchStream({
   const [historyError, setHistoryError] = useState<string | null>(null);
 
   const lastSeqRef = useRef<number>(initialSeq);
+  const liveMatchSeqRef = useRef<number>(-1);
   const wsRef = useRef<WebSocket | null>(null);
   const retryTimerRef = useRef<number | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
   const attemptRef = useRef<number>(0);
   const unmountedRef = useRef<boolean>(false);
   const currentUserRef = useRef(currentUser);
   currentUserRef.current = currentUser;
+
+  const cancelPendingSync = useCallback(() => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+  }, []);
+
+  // Authoritative monotonic update for liveMatch + liveInnings together.
+  // Rejects stale snapshots whose lastSeq is strictly lower than what we have
+  // already applied (prevents slow HTTP polls or duplicate WS frames from
+  // reverting the scoreboard).
+  const applyLiveMatch = useCallback(
+    (
+      nextMatch: MatchSummary | null | undefined,
+      inningsOverride?: InningsSummary[] | null,
+      options?: { force?: boolean; fallbackSeq?: number }
+    ): boolean => {
+      if (!nextMatch) return false;
+      const incomingSeq = Math.max(nextMatch.lastSeq ?? 0, options?.fallbackSeq ?? 0);
+      const isForce = Boolean(options?.force);
+
+      if (!isForce && liveMatchSeqRef.current >= 0 && incomingSeq < liveMatchSeqRef.current) {
+        return false;
+      }
+
+      if (incomingSeq > liveMatchSeqRef.current) {
+        liveMatchSeqRef.current = incomingSeq;
+      }
+      if (incomingSeq > lastSeqRef.current) {
+        lastSeqRef.current = incomingSeq;
+        setLastSeq(incomingSeq);
+      }
+
+      const normalizedNext: MatchSummary =
+        nextMatch.lastSeq >= incomingSeq ? nextMatch : { ...nextMatch, lastSeq: incomingSeq };
+
+      setLiveMatch(normalizedNext);
+      if (inningsOverride && inningsOverride.length > 0) {
+        setLiveInnings(inningsOverride);
+      } else if (normalizedNext.innings.length > 0) {
+        setLiveInnings(normalizedNext.innings);
+      }
+      cancelPendingSync();
+      return true;
+    },
+    [cancelPendingSync]
+  );
+
+  // Project immediate ball totals onto liveMatch ONLY when a ball arrives
+  // without an accompanying match snapshot (e.g., replay/commentary/slim frame)
+  // and its seq is strictly newer than the last applied authoritative snapshot.
+  const projectBallOntoLiveMatch = useCallback((ball: BallEvent) => {
+    if (ball.seq <= liveMatchSeqRef.current) return;
+    setLiveMatch((prev) => {
+      if (!prev) return prev;
+      if (ball.seq <= (prev.lastSeq ?? 0)) return prev;
+      const hasTotals =
+        ball.totalRuns !== undefined &&
+        ball.totalRuns !== null &&
+        ball.totalWickets !== undefined &&
+        ball.totalWickets !== null;
+      if (!hasTotals) return prev;
+      const totalRuns = ball.totalRuns!;
+      const totalWickets = ball.totalWickets!;
+      return {
+        ...prev,
+        currentInnings: ball.innings,
+        runs: totalRuns,
+        wickets: totalWickets,
+        scoreText: ball.scoreLabel || `${totalRuns}/${totalWickets}`,
+        lastSeq: ball.seq,
+      };
+    });
+  }, []);
 
   const commitBalls = useCallback((incoming: BallEvent[]) => {
     if (incoming.length === 0) return;
@@ -190,26 +267,28 @@ export function useMatchStream({
         const full = await fetchMatchBalls(matchId, 0);
         if (unmountedRef.current) return;
         applyFullHistory(full.balls, full.match);
-        if (full.match) setLiveMatch(full.match);
-        if (full.innings) setLiveInnings(full.innings);
+        applyLiveMatch(full.match, full.innings, { force: true });
         return;
       }
       if (data.balls.length > 0) commitBalls(data.balls);
-      if (data.match) {
-        setLiveMatch(data.match);
-        if (data.match.lastSeq > lastSeqRef.current) {
-          lastSeqRef.current = data.match.lastSeq;
-          setLastSeq(data.match.lastSeq);
-        }
-      }
-      if (data.innings && data.innings.length > 0) setLiveInnings(data.innings);
+      applyLiveMatch(data.match, data.innings);
     } catch (err) {
       if (unmountedRef.current) return;
       setHistoryError(err instanceof Error ? err.message : "Failed to load ball-by-ball feed");
     } finally {
       if (!unmountedRef.current) setLoadingHistory(false);
     }
-  }, [matchId, enabled, commitBalls, applyFullHistory]);
+  }, [matchId, enabled, commitBalls, applyFullHistory, applyLiveMatch]);
+
+  const scheduleAuthoritativeSync = useCallback(() => {
+    if (syncTimerRef.current !== null || unmountedRef.current) return;
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      if (!unmountedRef.current) {
+        void refreshHistory();
+      }
+    }, 200);
+  }, [refreshHistory]);
 
   const handleWsPayload = useCallback(
     (rawData: string) => {
@@ -286,6 +365,14 @@ export function useMatchStream({
       if (type === "match" || type === "match_update" || type === "snapshot") {
         const matchCandidate = msg.match ?? msg.data ?? msg;
         const m = normalizeMatch(matchCandidate);
+        const rawInnings = Array.isArray(msg.innings)
+          ? msg.innings
+          : msg.scorecard && typeof msg.scorecard === "object" && Array.isArray((msg.scorecard as Record<string, unknown>).innings)
+            ? ((msg.scorecard as Record<string, unknown>).innings as unknown[])
+            : null;
+        const parsedInnings = rawInnings
+          ? rawInnings.map((i, idx) => normalizeInnings(i, idx + 1)).filter((x): x is InningsSummary => Boolean(x))
+          : null;
         if (m) {
           const isFreshReset =
             m.status === "live" &&
@@ -294,26 +381,14 @@ export function useMatchStream({
             (m.wickets ?? 0) === 0 &&
             (!m.overs || m.overs === "0.0") &&
             !Array.isArray(msg.balls);
-          if (isFreshReset) {
+          const applied = applyLiveMatch(m, parsedInnings, { force: isFreshReset });
+          if (applied && isFreshReset) {
             const cutoff = m.lastSeq ?? lastSeqRef.current;
             setBalls((prev) => prev.filter((b) => b.seq > cutoff));
             setLivePredictions([]);
           }
-          if (m.lastSeq > lastSeqRef.current) {
-            lastSeqRef.current = m.lastSeq;
-            setLastSeq(m.lastSeq);
-          }
-          setLiveMatch(m);
-        }
-        const rawInnings = Array.isArray(msg.innings)
-          ? msg.innings
-          : msg.scorecard && typeof msg.scorecard === "object" && Array.isArray((msg.scorecard as Record<string, unknown>).innings)
-            ? ((msg.scorecard as Record<string, unknown>).innings as unknown[])
-            : null;
-        if (rawInnings) {
-          setLiveInnings(rawInnings.map((i, idx) => normalizeInnings(i, idx + 1)).filter((x): x is InningsSummary => Boolean(x)));
-        } else if (m && m.innings.length > 0) {
-          setLiveInnings(m.innings);
+        } else if (parsedInnings) {
+          setLiveInnings(parsedInnings);
         }
         if (Array.isArray(msg.balls)) {
           const list = msg.balls.map((b) => normalizeBall(b, matchId)).filter((x): x is BallEvent => Boolean(x));
@@ -322,28 +397,55 @@ export function useMatchStream({
         return;
       }
 
+      if (type === "commentary") {
+        const ball = normalizeBall(msg.ball ?? msg.data ?? msg, matchId);
+        if (ball) {
+          commitBalls([ball]);
+          if (ball.seq > liveMatchSeqRef.current) {
+            projectBallOntoLiveMatch(ball);
+            scheduleAuthoritativeSync();
+          }
+        }
+        return;
+      }
+
       if (type === "replay" || Array.isArray(msg.balls) || Array.isArray(msg.events)) {
         const arr = Array.isArray(msg.balls) ? msg.balls : Array.isArray(msg.events) ? msg.events : [];
         const list = arr.map((b) => normalizeBall(b, matchId)).filter((x): x is BallEvent => Boolean(x));
-        if (list.length > 0) commitBalls(list);
+        if (list.length > 0) {
+          commitBalls(list);
+          const latest = list[list.length - 1];
+          if (latest.seq > liveMatchSeqRef.current) {
+            projectBallOntoLiveMatch(latest);
+            scheduleAuthoritativeSync();
+          }
+        }
         return;
       }
 
       // Single ball event envelope or flat object
       const candidate = msg.ball ?? msg.data ?? msg;
       const ball = normalizeBall(candidate, matchId);
+      const envelopeMatch = msg.match ? normalizeMatch(msg.match) : null;
       if (ball) {
         commitBalls([ball]);
       }
-      if (msg.match) {
-        const m = normalizeMatch(msg.match);
-        if (m) {
-          setLiveMatch(m);
-          if (m.innings.length > 0) setLiveInnings(m.innings);
-        }
+      if (envelopeMatch) {
+        applyLiveMatch(envelopeMatch, null, { fallbackSeq: ball?.seq });
+      } else if (ball && ball.seq > liveMatchSeqRef.current) {
+        projectBallOntoLiveMatch(ball);
+        scheduleAuthoritativeSync();
       }
     },
-    [matchId, commitBalls, mergeChat, refreshHistory]
+    [
+      matchId,
+      commitBalls,
+      mergeChat,
+      refreshHistory,
+      applyLiveMatch,
+      projectBallOntoLiveMatch,
+      scheduleAuthoritativeSync,
+    ]
   );
 
   const connectWs = useCallback(() => {
@@ -440,6 +542,8 @@ export function useMatchStream({
       cached?.balls.length ? cached.balls[cached.balls.length - 1].seq : 0
     );
     lastSeqRef.current = cachedSeq;
+    liveMatchSeqRef.current = cached?.match?.lastSeq ?? -1;
+    cancelPendingSync();
     setBalls(cached?.balls || []);
     setLiveMatch(cached?.match || null);
     setLiveInnings(cached?.innings || null);
@@ -474,8 +578,14 @@ export function useMatchStream({
       .then((data) => {
         if (cancelled || unmountedRef.current) return;
         applyFullHistory(data.balls, data.match);
-        if (data.match) setLiveMatch(data.match);
-        if (data.innings && data.innings.length > 0) setLiveInnings(data.innings);
+        // Before the WebSocket connects, the initial full fetch is authoritative
+        // even if the backend DB was wiped and lastSeq restarted lower than cache.
+        applyLiveMatch(data.match, data.innings, {
+          force:
+            wsRef.current === null ||
+            liveMatchSeqRef.current < 0 ||
+            Boolean(data.match && data.match.lastSeq >= liveMatchSeqRef.current),
+        });
       })
       .catch((err) => {
         if (cancelled || unmountedRef.current) return;
@@ -490,6 +600,7 @@ export function useMatchStream({
     return () => {
       cancelled = true;
       unmountedRef.current = true;
+      cancelPendingSync();
       if (retryTimerRef.current) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
@@ -501,7 +612,7 @@ export function useMatchStream({
         wsRef.current = null;
       }
     };
-  }, [matchId, enabled, initialSeq, commitBalls, applyFullHistory, connectWs, mergeChat]);
+  }, [matchId, enabled, initialSeq, commitBalls, applyFullHistory, applyLiveMatch, cancelPendingSync, connectWs, mergeChat]);
 
   return {
     balls,

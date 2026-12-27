@@ -217,7 +217,11 @@ export function normalizeMatch(raw: unknown): MatchSummary | null {
   const runs = num(raw.runs) ?? num(raw.scoreRuns) ?? num(raw.currentRuns) ?? num(raw.current_runs) ?? null;
   const wickets = num(raw.wickets) ?? num(raw.currentWickets) ?? num(raw.current_wickets) ?? null;
   const overs = raw.overs !== undefined && raw.overs !== null ? String(raw.overs) : null;
-  const scoreText = str(raw.score) || (runs !== null && wickets !== null ? `${runs}/${wickets}` : undefined);
+  const scoreText =
+    str(raw.scoreText) ||
+    str(raw.score_text) ||
+    str(raw.score) ||
+    (runs !== null && wickets !== null ? `${runs}/${wickets}` : undefined);
 
   const strikerRaw = isRecord(raw.striker) ? raw.striker : null;
   const nonStrikerRaw = isRecord(raw.nonStriker ?? raw.non_striker) ? ((raw.nonStriker ?? raw.non_striker) as UnknownRecord) : null;

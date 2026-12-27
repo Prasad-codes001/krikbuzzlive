@@ -156,7 +156,7 @@ Copy `backend/.env.example` → `backend/.env` and `frontend/.env.example` → `
 | `ALLOWED_ORIGIN_REGEX` | Optional regex for preview deployment origins | `""` (e.g. `https://.*\.vercel\.app`) |
 | `ADMIN_EMAILS` / `ADMIN_PASSWORD` | Bootstrap persistent admin account(s) | *(empty)* |
 | `DEMO_ADMIN_ENABLED` | Local/demo admin toggle (**refused in `production`**) | `false` |
-| `DEMO_ADMIN_EMAIL` / `DEMO_ADMIN_PASSWORD` | Local-only demo admin credentials | `demo-admin@krikbuzz.local` / *(set in `.env`)* |
+| `DEMO_ADMIN_EMAIL` / `DEMO_ADMIN_PASSWORD` | Local-only demo admin credentials | `demo-admin@krikbuzz.local` / `KrikbuzzDemo@2026` |
 | `PERMANENT_ADMIN_EMAIL` | Admin account protected from demotion by other admins | `admin@krikbuzz.com` |
 | `SIMULATOR_ENABLED` | Enable continuous live demo simulation | `true` |
 | `SIMULATOR_INTERVAL_SECONDS` | Ball interval (capped at `<= 3.0s`) | `2.5` |

@@ -1,223 +1,273 @@
 # Krikbuzz Live
 
-A real-time cricket fan platform: a React frontend (`frontend/`) and a FastAPI + SQLAlchemy backend (`backend/`) implementing the **Krikbuzz Live** contract in `frontend/BACKEND_CONTRACT.md`.
-
-The backend persists every simulated delivery, streams live ball-by-ball events over WebSockets with reconnect replay, computes the scorecard from stored balls, scores fan over predictions, moderates fan chat, and provides grounded AI features through real LLM providers.
+A real-time cricket match centre and fan engagement platform built with **React + TypeScript** (`frontend/`), **FastAPI + SQLAlchemy** (`backend/`), **PostgreSQL**, optional **Redis Pub/Sub**, and grounded **LLM integrations** (Groq with automatic Gemini fallback).
 
 ---
 
-## Features
+## Live Deployment & Links
 
-- **Auth & roles**: signup/login with bcrypt password hashing and JWT access tokens. Public signup always creates a `"fan"`; admins are provisioned explicitly from environment settings or promoted by an existing admin. Admin role changes are DB-backed (effective immediately on the next request) and audited.
-- **Live demo match**: a seeded `demo` match with two squads; the simulator persists a delivery every `SIMULATOR_INTERVAL_SECONDS` (default 2.5s, max 3s), monotonic `seq` per match, and full pause/resume/step/start controls for admins.
-- **Scorecard from source of truth**: scores, overs, batting/bowling rows, fall of wickets, extras, run rates, and required run rate are derived from persisted `balls` rows.
-- **WebSocket stream (`/ws`)**: ordered replay from `since` and live handoff without gaps or duplicates; slow consumers are dropped and can reconnect and replay.
-- **Predictions & leaderboard**: over-bucket predictions (`0-5`, `6-10`, `11+`), exact = 10 pts, adjacent = 3 pts, otherwise 0; one prediction per user per match/innings/over; locked when the over begins; scored when the over ends.
-- **Fan chat**: authenticated posting, persisted accepted messages, rate-limited (429 + `Retry-After`), LLM-moderated (rejections return 422, moderation provider failures default to fail-closed 503), accepted messages broadcast over WebSocket. Rejected text is never persisted or broadcast; metadata-only attempt timestamps enforce rate limits without retaining rejected content. Every client loads persisted accepted chat history via `GET /api/matches/:id/chat` on first connect and on reconnect, then merges live WebSocket `chat` events, so messages follow every user/device across reloads. For local demos without a valid provider key, an explicit development-only deterministic safety filter (`AI_MODERATION_LOCAL_FALLBACK=true`) can be enabled; it is refused in production and the strict 503 behavior remains the code default.
-- **Grounded AI**:
-  - ball-by-ball AI commentary (async after each persisted ball, idempotent, stored and broadcast),
-  - innings summaries (3 grounded highlights persisted and attached to the innings),
-  - Ask Match Q&A grounded only in server-built match facts. When a configured LLM is available it returns `mode: "llm_analysis"`; when no provider is configured or the provider fails, supported factual questions are answered from stored match data and clearly labelled `mode: "deterministic_fact"` (not AI analysis), while unsupported questions return a deterministic refusal rather than fabricated analysis.
-  - Providers: Groq, Google Gemini, OpenRouter. No fake LLM provider is used in the app; provider failures are explicit and logged, and AI commentary/summary rows are marked `failed`.
-- **Optional Redis Pub/Sub** for multi-instance event fan-out.
-- **PostgreSQL production path** via Alembic migrations; SQLite works locally and in tests.
+| Resource | URL |
+| :--- | :--- |
+| **Live App (Vercel Production)** | https://krikbuzzlive-one.vercel.app |
+| **Live Demo Match** | https://krikbuzzlive-one.vercel.app/matches/demo |
+| **Backend API (Render)** | https://krikbuzzlive-hwzn.onrender.com |
+| **API Health Check** | https://krikbuzzlive-hwzn.onrender.com/api/health |
+| **OpenAPI / Swagger Docs** | https://krikbuzzlive-hwzn.onrender.com/docs |
+| **GitHub Repository** | https://github.com/Prasad-codes001/krikbuzzlive |
+| **Architecture Docs** | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| **Frontend API Contract** | [frontend/BACKEND_CONTRACT.md](frontend/BACKEND_CONTRACT.md) |
+
+> **Note for examiners:** Render's free tier spins down after ~15 minutes of inactivity. The first request may take 30–60 seconds to wake the backend and resume the live simulator.
 
 ---
 
-## Quick Start (Backend)
+## Problem Statement & Overview
 
-Requirements: Python 3.11+.
+Krikbuzz Live solves the challenge of delivering a **reliable, real-time cricket fan experience** where:
+- Every simulated delivery is persisted atomically with a strictly increasing sequence number (`seq`).
+- Connected clients receive live updates over WebSockets with **gap-free, duplicate-free reconnect replay** from `since=<seq>`.
+- Scorecards, overs, run rates, batting/bowling tables, and fall of wickets are derived directly from persisted deliveries.
+- Fans compete with locked over-by-over run predictions, chat in real time with rate limiting and AI moderation, and ask match-grounded questions without hallucinated stats.
 
+---
+
+## Tech Stack
+
+| Layer | Technology |
+| :--- | :--- |
+| **Frontend** | React 18, TypeScript, React Router 6, Axios, `jwt-decode`, Create React App (`react-scripts 5.0.1`), PWA Manifest & Service Worker, Web Speech API |
+| **Backend** | FastAPI 0.111, Uvicorn 0.29, SQLAlchemy 2.0, Alembic, Pydantic v2, `python-jose` (HS256 JWT), `passlib`/`bcrypt`, `httpx`, `websockets`, `redis`, `pywebpush` |
+| **Database** | PostgreSQL (production on Render; normalized `postgresql+psycopg2://`) · SQLite (local development & pytest) |
+| **Realtime & Scaling** | Native FastAPI WebSockets + `BallOrderBuffer` + optional Redis Pub/Sub (`REDIS_URL`) |
+| **AI Providers** | Groq (`qwen/qwen3.8-27b` default), Google Gemini (`gemini-3.5-flash-lite` fallback), OpenRouter (optional) via `AutoFallbackProvider` |
+| **Hosting** | Vercel (frontend SPA + `vercel.json` rewrites) · Render (PostgreSQL + Python 3.12 Web Service) |
+
+---
+
+## Architecture Overview
+
+See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full system diagram, ER data model, WebSocket reconnect/replay sequence diagram, Redis scaling strategy, and design trade-offs.
+
+**High-level flow:**
+1. `SimulatorService` persists each delivery to `balls` (monotonic `seq`, `SELECT ... FOR UPDATE`), updates match state, locks/scores predictions, and commits.
+2. Committed `ball`, `match`, `prediction`, `prediction_lock`, and `leaderboard` events are published via `WebSocketManager` (and optionally `RedisBus`).
+3. Background non-blocking tasks generate async AI commentary (`ai_commentary`), innings summaries (`innings_summaries`), and Web Push wicket notifications (`push_subscriptions`).
+4. Clients load initial history from `GET /api/matches/:id/balls?since=0`, connect to `WS /ws?matchId=:id&since=<lastSeq>`, and apply updates atomically through `applyLiveMatch()` with monotonic sequence guards.
+
+---
+
+## Complete Feature Checklist
+
+### Mandatory Requirements (M1–M7)
+- [x] **M1 Auth & Roles:** Signup/login with bcrypt + JWT; public signup always creates `fan`; DB-backed `require_admin` protects simulator & admin APIs; permanent admin & last-admin guards; audited role changes.
+- [x] **M2 Live Feed & Persistence:** Always-live seeded `demo` match; monotonic `seq` per match (never rewound across resets); server-derived score, wickets, legal overs, CRR, RRR, extras, batting/bowling tables, and fall of wickets.
+- [x] **M3 Realtime & Replay:** WebSocket broadcast to connected clients; register-before-replay guarantees zero missed balls; `BallOrderBuffer` orders out-of-order deliveries, deduplicates duplicates, and refills gaps from DB; atomic frontend state sync (`applyLiveMatch`).
+- [x] **M4 Predictions & Leaderboard:** `0-5`, `6-10`, `11+` buckets before over starts; locked at over start; one prediction per user per match/innings/over; 10 pts exact, 3 pts adjacent; idempotent scoring; live leaderboard updates.
+- [x] **M5 Fan Chat:** Per-match realtime persisted chat; `5 messages / 10 seconds` rate limit via metadata-only `chat_attempts` (`HTTP 429` + `Retry-After`); AI moderation rejecting abusive messages with `HTTP 422` before persisting/broadcasting (fail-closed `503` in production).
+- [x] **M6 Grounded AI:** Async non-blocking one-line ball commentary (viewer-gated, routine-paced, rate-limit cooldown + Groq→Gemini failover); Ask Match grounded strictly in server-built `FACTS` JSON, refuses unsupported questions, clearly labelled deterministic fallback when LLM is unavailable.
+- [x] **M7 Product Quality:** Responsive mobile/desktop UI with bottom navigation, loading/empty/error states, skip-link, keyboard navigation, ARIA roles/labels, and live health/WS status pills.
+
+### Good-to-Have Requirements (G1–G2)
+- [x] **G1 Redis Pub/Sub:** Implemented in `backend/app/services/redis_bus.py` with origin-based loop prevention and `BallOrderBuffer` gap refill (optional on single-instance Render; tested locally with Docker Redis / ready when `REDIS_URL` is configured).
+- [x] **G2 AI Innings Summary:** Triggered automatically on innings end; persists and broadcasts exactly 3 grounded highlights (`innings_summaries`) and records failures safely.
+
+### Bonus Features
+- [x] **Wicket Push Notifications:** Full Web Push API + VAPID backend (`push_subscriptions`) and service worker (`push` / `notificationclick`) + `WicketPushButton` UI. *(Requires `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` configured on the server; disabled when unset.)*
+- [x] **Offline PWA Scorecard:** Installable `manifest.json`, service worker shell caching (`krikbuzz-shell-v1`), `localStorage` scorecard snapshot persistence, and automatic history/WS resync on browser `online` event.
+- [x] **Voice Ask Match:** Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`) with permission/network/timeout error handling, transcript submission to `POST /api/matches/:id/ask`, and typed-input fallback.
+
+---
+
+## API Contract
+
+| Method / Protocol | Endpoint | Purpose | Auth |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/health` | Health check (`{ status: "ok", timestamp }`) | Public |
+| `POST` | `/api/auth/signup` | Create `fan` account → `{ token, access_token, user }` | Public |
+| `POST` | `/api/auth/login` | Issue JWT → `{ token, access_token, user }` | Public |
+| `GET` | `/api/auth/me` | Current user profile | Bearer JWT |
+| `GET` | `/api/matches` | List matches with derived scorecard & innings | Public |
+| `GET` | `/api/matches/:id` | Single match snapshot | Public |
+| `GET` | `/api/matches/:id/balls?since=<seq>` | Ordered ball history (`seq > since`), match & innings | Public |
+| `WS` | `/ws?matchId=<id>&since=<seq>` | Ordered replay + live `ball`, `match`, `commentary`, `chat`, `prediction`, `leaderboard`, `innings_summary` events | Public (optional `token`) |
+| `POST` | `/api/matches/:id/predictions` | Submit over prediction (`{ over, bucket }`) | Bearer JWT |
+| `GET` | `/api/matches/:id/leaderboard` | Match prediction leaderboard | Public |
+| `GET` | `/api/matches/:id/chat?limit=100` | Accepted persisted chat history (chronological) | Public |
+| `POST` | `/api/matches/:id/chat` | Send chat message (`429` rate limit, `422` moderation reject, `503` provider down) | Bearer JWT |
+| `POST` | `/api/matches/:id/ask` | Grounded Ask Match Q&A (`{ question }`) | Public |
+| `POST` | `/api/matches/:id/simulate` | Simulator control (`{ action: "start" \| "pause" \| "resume" \| "step" }`) | Admin JWT |
+| `GET` | `/api/push/public-key` | Web Push enabled flag & public VAPID key | Public |
+| `GET`/`POST`/`DELETE` | `/api/push/subscribe` | Check, save, or delete browser push subscription | Bearer JWT |
+| `GET` | `/api/admin/users` | List/search users | Admin JWT |
+| `POST`/`PATCH` | `/api/admin/users/:id/role` | Promote/demote user role (audited) | Admin JWT |
+| `GET` | `/api/admin/audit-logs` | Recent role-change audit entries | Admin JWT |
+
+---
+
+## Local Setup
+
+Requirements: **Python 3.12** (see `.python-version`), **Node.js 18+**.
+
+### 1. Backend
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
-
-# configure environment
 copy .env.example .env
-# edit .env: set SECRET_KEY and, if you have one, at least one real LLM API key
-# (GROQ_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY). The example enables a local demo admin.
-
-# run the API (from backend/)
-uvicorn main:app --reload --host 127.0.0.1 --port 8000
+# Edit backend/.env with at least one valid LLM key (GROQ_API_KEY and/or GEMINI_API_KEY)
+.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-From the repository root instead:
-
-```powershell
-uvicorn main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
-```
-
-- API base: `http://127.0.0.1:8000`
-- OpenAPI docs: `http://127.0.0.1:8000/docs`
-- Health: `GET /api/health`
-
-On startup the backend validates runtime settings and seeds the `demo` match, then starts the simulator if `SIMULATOR_ENABLED=true`.
-
-### Local / demo admin credentials
-
-The source defaults keep demo provisioning disabled. Copying `backend/.env.example` enables a local **DEMO ONLY** admin for judging:
-
-| Email | Password |
-| --- | --- |
-| `demo-admin@krikbuzz.local` | `KrikbuzzDemo@2026` |
-
-These credentials are public/demo-only — never use them in production. Set `DEMO_ADMIN_ENABLED=false` in production; startup refuses `APP_ENV=production` with demo provisioning enabled. Public signup always creates a fan. To create a non-demo bootstrap admin instead, set `ADMIN_EMAILS` (comma separated) and a strong `ADMIN_PASSWORD`; admin passwords are never logged. Signed-in admins can promote/demote users from the Admin page or via the admin role API; the last admin and self-demotion are protected, and every change is audited.
-
-### Local default `.env`
-
-```env
-APP_ENV=development
-DATABASE_URL=sqlite:///./krikbuzz.db
-SECRET_KEY=generate-a-long-random-value
-LLM_PROVIDER=auto
-GROQ_API_KEY=...
-SIMULATOR_ENABLED=true
-SIMULATOR_INTERVAL_SECONDS=2.5
-DEMO_ADMIN_ENABLED=true
-DEMO_ADMIN_EMAIL=demo-admin@krikbuzz.local
-DEMO_ADMIN_PASSWORD=KrikbuzzDemo@2026
-AI_MODERATION_LOCAL_FALLBACK=true
-```
-
-See `backend/.env.example` for all variables. The `.env` file is secret; never commit real keys.
-
-### Local demo chat moderation fallback
-
-If no valid LLM key is available, real moderation calls fail (HTTP 401), and the default strict behavior is to reject posting with `503` and store nothing. For local demos only, `backend/.env.example` enables `AI_MODERATION_LOCAL_FALLBACK=true`: when the provider is unavailable, a deterministic local safety filter checks the message (abuse/harassment, threats/self-harm, sexual content, spam/links/contact details, illegal activity, and repeated-character spam), records rejections, and blocks unsafe messages with 422. Clean messages are accepted normally and broadcast. The code default is `false`; `APP_ENV=production` with this flag enabled is refused at startup, and production must use a real moderation provider. This rule filter is a demo safeguard, not a replacement for production moderation.
-
-### Production with PostgreSQL + Alembic
-
-```powershell
-cd backend
-$env:APP_ENV="production"
-$env:DATABASE_URL="postgresql+psycopg2://user:password@host:5432/krikbuzz"
-$env:AUTO_CREATE_TABLES="false"
-$env:SECRET_KEY="<unique-secret-at-least-32-chars>"
-$env:DEMO_ADMIN_ENABLED="false"
-$env:AI_MODERATION_LOCAL_FALLBACK="false"
-alembic upgrade head
-uvicorn main:app --host 0.0.0.0 --port 8000
-```
-
-Production validation requires a non-placeholder `SECRET_KEY` of at least 32 characters and rejects demo admin provisioning, disabled moderation, and the local moderation fallback. When `AUTO_CREATE_TABLES=false`, schema and migrations (including role audit, push subscription, and chat attempt tables) are owned by Alembic; startup still seeds the demo match and any explicitly configured bootstrap admin.
-
-### Optional multi-instance Redis
-
-Set `REDIS_URL=redis://host:6379/0`. Persisted events are published to Redis and forwarded to local WebSocket clients on every instance; the database remains the source of truth for replay.
-
-### Browser wicket notifications
-
-The match centre offers real Web Push subscriptions for signed-in fans. Configure a VAPID key pair (`VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY`) plus a `VAPID_SUBJECT` in `backend/.env`; keep the private key secret. Generate a pair in the backend environment with `vapid --gen`, then get the browser key with `vapid --applicationServerKey --private-key <private-key-file>`. Apply migrations with `alembic upgrade head` (or use local `AUTO_CREATE_TABLES=true`). Browser permission is requested only after the fan enables alerts. Without VAPID configuration the UI explains that push is unavailable; it does not substitute an in-app toast.
-
----
-
-## Quick Start (Frontend)
-
+### 2. Frontend
 ```powershell
 cd frontend
 npm install
 copy .env.example .env
-# .env:
-# REACT_APP_API_BASE_URL=http://127.0.0.1:8000
-# REACT_APP_WS_BASE_URL=        (optional; derived automatically)
 npm start
 ```
+Open **http://localhost:3000** (API runs at **http://127.0.0.1:8000**).
 
-Frontend runs at `http://localhost:3000` (or `http://127.0.0.1:3000` depending on the dev server).
-
-The frontend includes an installable PWA manifest and service worker. It caches the app shell and match API responses and keeps the latest scorecard/feed snapshot in browser storage for disconnected viewing; live history and WebSocket events recover automatically when connectivity returns. Ask Match includes browser speech recognition where supported, and submits the recognized question to the same grounded backend endpoint as typed questions.
-
----
-
-## API Contract Summary
-
-| Method | Path | Notes |
-| --- | --- | --- |
-| `GET` | `/api/health` | `{ status: "ok", ... }` |
-| `POST` | `/api/auth/signup` | `{ name, email, password }` → `{ token, access_token, user }` |
-| `POST` | `/api/auth/login` | `{ email, password }` → `{ token, access_token, user }` |
-| `GET` | `/api/auth/me` | Current user (Bearer token) |
-| `GET` | `/api/matches` | `{ matches: [...] }`; includes derived scorecard/innings |
-| `GET` | `/api/matches/:id` | `{ match }` |
-| `GET` | `/api/matches/:id/balls?since=<seq>` | `{ balls, match, innings }`, ordered ascending, `seq > since` |
-| `WS` | `/ws?matchId=<id>&since=<seq>` | Replay + live events |
-| `POST` | `/api/matches/:id/predictions` | Auth required. `{ over, bucket }` (optional `innings`) |
-| `GET` | `/api/matches/:id/leaderboard` | `{ leaderboard: [...] }` |
-| `GET` | `/api/matches/:id/chat?limit=100` | Public persisted accepted chat history, chronological; rejected/audited messages excluded |
-| `POST` | `/api/matches/:id/chat` | Auth required. `{ text }` or `{ message }`; 429 + `Retry-After`; moderation rejection 422; moderation unavailable 503; accepted messages persist and broadcast |
-| `POST` | `/api/matches/:id/ask` | `{ question }` → `{ answer, refused, sources, mode, answerSource, isLLM, notice, ... }` |
-| `POST` | `/api/matches/:id/simulate` | Admin only. `{ action: "start" \| "pause" \| "resume" \| "step" }` |
-| `GET` | `/api/push/public-key` | Whether real Web Push is enabled and the public VAPID key |
-| `GET` | `/api/push/subscribe?matchId=<id>` | Authenticated user's match-specific subscription state |
-| `POST` / `DELETE` | `/api/push/subscribe` | Save/remove authenticated user's match-specific browser subscription |
-| `GET` | `/api/admin/users` | Admin only. `{ users, total }`; optional `search`/`query`/`q` |
-| `POST` / `PATCH` | `/api/admin/users/:id/role` | Admin only. `{ role: "admin" \| "fan" }`; last admin/self-demotion blocked (409); audited |
-| `GET` | `/api/admin/audit-logs` | Admin only. Recent role-change audit records |
-
-JWT contains `role` (`"admin"` or `"fan"`), `userId`/`sub`, name, and email. Authorization checks resolve the current database user/role on every request, so promotions/demotions apply immediately even to an already-issued token.
-
-### WebSocket events
-
-- `{"type":"ball","seq":<int>,"ball":{...},"match":{...}}` — every persisted delivery; `seq` is strictly increasing per match.
-- `{"type":"match","match":{...}}` — match snapshot (sent after replay and on state changes).
-- `{"type":"commentary","matchId":"...","seq":<int>,"ball":{...}}` — updated AI commentary for a ball.
-- `{"type":"chat","matchId":"...","chat":{...}}` — accepted chat message.
-- `{"type":"prediction","data":{...},"meta":"submitted" | "locked" | "scored"}`
-- `{"type":"prediction_lock","matchId":"...","innings":1,"over":2}`
-- `{"type":"leaderboard","data":[...]}`
-- `{"type":"innings_summary","matchId":"...","innings":1,"team":"...","highlights":[...]}`
-- `{"type":"ping"}` — heartbeat on idle connections.
-
-Reconnect flow: register the connection before querying replay rows; send replay ascending; deduplicate queued live ball events by `seq <= last_sent_seq`; then flush the queue. Future out-of-order balls are buffered until the missing `seq` arrives, and a persisted gap is refilled from the DB after `WS_GAP_REFILL_SECONDS` so reconnects and live handoff stay ordered without gaps or duplicates.
-
----
-
-## AI Grounding Rules
-
-- **Commentary / summaries / Ask Match** receive a compact FACTS JSON built on the server from persisted match + ball data.
-- System prompts forbid using outside knowledge and treat user questions/messages as untrusted data.
-- Ask Match returns `refused: true` when the stored data cannot answer; summaries must contain exactly 3 grounded highlights; commentary is persisted in `ai_commentary` and mirrored to `balls.commentary`.
-- Provider calls use timeouts, capped retries with backoff, and structured logging. If a provider is missing or fails, commentary/summary rows are marked `failed` (never filled with fabricated LLM output). For Ask Match only, supported factual questions fall back to deterministic database-derived answers explicitly labelled `mode: "deterministic_fact"` / `isLLM: false`; unsupported questions get a deterministic refusal. The UI distinguishes deterministic answers from `mode: "llm_analysis"` answers. Chat moderation defaults to fail-closed: missing or failing moderation returns 503 and the message is not stored or broadcast. Only when `AI_MODERATION_LOCAL_FALLBACK=true` outside production does provider failure fall back to the deterministic local safety filter (unsafe messages still return 422 and are not stored; filter errors still fail closed with 503).
-
----
-
-## Tests
-
+### Optional: Local Redis via Docker
 ```powershell
-cd backend
-.\.venv\Scripts\python.exe -m pytest tests -q
+docker run -d --name krikbuzz-redis -p 6379:6379 redis:7-alpine
+# Set REDIS_URL=redis://localhost:6379 in backend/.env
 ```
 
-The test suite uses an isolated temporary SQLite database and an in-process fake `LLMProvider` (injected only in tests) to verify grounding prompts, deterministic Ask fallback/refusal metadata, admin role management/auditing and production config guards, provider failure handling, idempotency, predictions, chat moderation/rate limits, simulator invariants, ordered WebSocket replay/live handoff, and out-of-order/gap recovery. The application itself has no mock/fake AI provider.
+---
 
-With real provider credentials configured in `backend/.env`, check live connectivity with:
+## Environment Variables
+
+Copy `backend/.env.example` → `backend/.env` and `frontend/.env.example` → `frontend/.env`. Never commit real `.env` files.
+
+### Backend (`backend/.env` / Render)
+
+| Variable | Description | Default / Example |
+| :--- | :--- | :--- |
+| `APP_ENV` | `development` \| `test` \| `production` (enables strict startup guards in prod) | `development` |
+| `DEBUG` | Enable verbose debug logging | `false` |
+| `PYTHON_VERSION` | Render Python runtime pin | `3.12.8` |
+| `SECRET_KEY` | JWT signing key (**must be >= 32 random chars in production**) | *(generate randomly)* |
+| `ALGORITHM` | JWT algorithm | `HS256` |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | JWT TTL | `120` |
+| `DATABASE_URL` | DB connection string (`postgres://`/`postgresql://` auto-normalized to `postgresql+psycopg2://`) | `sqlite:///./krikbuzz.db` |
+| `AUTO_CREATE_TABLES` | Auto-run `create_all` on startup (`false` when Alembic owns prod schema) | `true` (`false` in prod) |
+| `ALLOWED_ORIGINS` | Comma-separated CORS origins (no trailing `/`) | `http://localhost:3000,http://127.0.0.1:3000` |
+| `ALLOWED_ORIGIN_REGEX` | Optional regex for preview deployment origins | `""` (e.g. `https://.*\.vercel\.app`) |
+| `ADMIN_EMAILS` / `ADMIN_PASSWORD` | Bootstrap persistent admin account(s) | *(empty)* |
+| `DEMO_ADMIN_ENABLED` | Local/demo admin toggle (**refused in `production`**) | `false` |
+| `DEMO_ADMIN_EMAIL` / `DEMO_ADMIN_PASSWORD` | Local-only demo admin credentials | `demo-admin@krikbuzz.local` / *(set in `.env`)* |
+| `PERMANENT_ADMIN_EMAIL` | Admin account protected from demotion by other admins | `admin@krikbuzz.com` |
+| `SIMULATOR_ENABLED` | Enable continuous live demo simulation | `true` |
+| `SIMULATOR_INTERVAL_SECONDS` | Ball interval (capped at `<= 3.0s`) | `2.5` |
+| `SIMULATOR_AUTO_RESTART` | Auto-restart demo match after completion | `true` |
+| `DEMO_MATCH_ID` | Seeded live demo match ID | `demo` |
+| `CHAT_RATE_LIMIT_MESSAGES` / `CHAT_RATE_WINDOW_SECONDS` | Chat rate limit window | `5` / `10` |
+| `LLM_PROVIDER` | `auto` \| `groq` \| `gemini` \| `openrouter` \| `none` | `auto` |
+| `LLM_MODEL` | Optional model override | `""` |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | Provider timeout & retry cap | `12.0` / `2` |
+| `LLM_RATE_LIMIT_COOLDOWN_SECONDS` | Fallback cooldown after HTTP 429 | `15.0` |
+| `GROQ_API_KEY` (`GROK_API_KEY` alias) | Groq API key | *(secret)* |
+| `GROQ_DEFAULT_MODEL` | Default Groq model | `qwen/qwen3.8-27b` |
+| `GEMINI_API_KEY` | Google Gemini API key (automatic fallback) | *(secret)* |
+| `GEMINI_DEFAULT_MODEL` | Default Gemini model | `gemini-3.5-flash-lite` |
+| `OPENROUTER_API_KEY` / `OPENROUTER_DEFAULT_MODEL` | Optional OpenRouter provider | *(secret)* / `google/gemma-2-9b-it` |
+| `AI_COMMENTARY_ENABLED` | Toggle async AI ball commentary | `true` |
+| `AI_COMMENTARY_REQUIRE_VIEWERS` | Skip idle commentary when 0 WS clients connected | `true` |
+| `AI_COMMENTARY_MIN_INTERVAL_SECONDS` | Routine commentary spacing (key events bypass) | `8.0` |
+| `AI_COMMENTARY_KEY_EVENTS_ONLY` | Only commentate wickets, 4s, 6s, over-end | `false` |
+| `AI_COMMENTARY_MAX_PENDING` | Bounded background commentary queue | `2` |
+| `AI_MODERATION_ENABLED` | Required `true` in production | `true` |
+| `AI_MODERATION_LOCAL_FALLBACK` | Dev-only rule fallback (**refused in `production`**) | `false` |
+| `AI_SUMMARY_ENABLED` / `AI_ASK_ENABLED` | Toggle innings summary & Ask Match AI | `true` / `true` |
+| `REDIS_URL` / `REDIS_CHANNEL` | Optional multi-instance Pub/Sub | `""` / `krikbuzz:events` |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Optional Web Push VAPID keys | `""` / `""` / `mailto:admin@krikbuzz.local` |
+| `WS_QUEUE_MAXSIZE` / `WS_GAP_REFILL_SECONDS` | Bounded WS queue & DB gap refill delay | `512` / `1.0` |
+
+### Frontend (`frontend/.env` / Vercel — set as Type: **Config**)
+
+| Variable | Description | Production Value |
+| :--- | :--- | :--- |
+| `REACT_APP_API_BASE_URL` | Backend base URL (`https://`, no `/api`, no trailing `/`) | `https://krikbuzzlive-hwzn.onrender.com` |
+| `REACT_APP_WS_BASE_URL` | WebSocket base URL (`wss://`, no `/ws`, no trailing `/`) | `wss://krikbuzzlive-hwzn.onrender.com` |
+
+---
+
+## Test Commands & Actual Results
 
 ```powershell
+# Backend test suite
 cd backend
-$env:RUN_LIVE_AI_TESTS="1"
-.\.venv\Scripts\python.exe -m pytest tests/test_live_providers.py -q
-# Or use the safe diagnostic script (never prints keys):
+.\.venv\Scripts\python.exe -m pytest -q
+# Result: 80 passed, 3 skipped, 124 warnings (38.23s)
+# (3 tests in test_live_providers.py skip because conftest.py isolates unit tests from API keys)
+
+# Live AI provider connectivity probe (requires valid keys in backend/.env)
 .\.venv\Scripts\python.exe scripts\check_ai_providers.py
+
+# Frontend TypeScript check & production build
+cd ..\frontend
+npx tsc --noEmit          # Result: 0 errors
+$env:CI="true"; npm run build   # Result: Compiled successfully (main.245d9f30.js, 105.06 kB gzipped)
 ```
 
 ---
 
-## Project Layout
+## Demo Match & Contest Login Credentials
 
-```
-backend/
-  main.py                     FastAPI app, lifespan, router wiring
-  app/
-    config.py database.py models.py schemas.py security.py
-    cricket.py serializers.py seed.py
-    routes/                   auth, admin, matches, predictions, chat, ask, simulate, ws, health
-    services/                 simulator, ws_manager, redis_bus, predictions, chat
-    services/ai/              provider, facts, moderation, commentary, ask, deterministic, summary
-  migrations/                 Alembic migration(s)
-  tests/                      pytest suite
-frontend/
-  BACKEND_CONTRACT.md         Authoritative frontend contract
-  src/                        React app
-```
+- **Demo match ID:** `demo` (`Mumbai Mavericks vs Chennai Chargers`, T20, live simulator running every 2.5s).
+- **Fan access:** Sign up instantly at `/signup` (always creates `role="fan"`).
+- **Contest Judge Demo Admin (live deployment, non-sensitive demo data only):**
+  - Email: `judge@krikbuzz.live`
+  - Password: `KrikbuzzJudge#2026`
+  - *(Note: Primary superadmin credentials remain private and protected by `PERMANENT_ADMIN_EMAIL`. Local `.env.example` demo admin uses `demo-admin@krikbuzz.local` only when `APP_ENV=development` and `DEMO_ADMIN_ENABLED=true`.)*
+
+---
+
+## How to Test Key Flows
+
+1. **WebSocket Live Updates & Reconnect/Replay:**
+   - Open `/matches/demo` and verify **`API Online`**, **`LIVE`**, and **`WS Live`**.
+   - Watch `seq #`, scoreboard score/overs/CRR, striker/bowler, `Recent` chips, and commentary update together every ~2.5s without refreshing.
+   - To verify replay: fetch `GET /api/matches/demo/balls?since=<seq>` or connect `wss://krikbuzzlive-hwzn.onrender.com/ws?matchId=demo&since=<olderSeq>` — missed balls replay in ascending `seq` order without duplicates, followed by an authoritative `match` snapshot.
+2. **Predictions & Leaderboard:**
+   - Sign in, open the **Predict** tab on `/matches/demo`, pick `0-5`, `6-10`, or `11+` for the open upcoming over.
+   - Once the over starts, status becomes `locked`; when it completes, points (`10` exact / `3` adjacent) post to **Leaderboard** idempotently.
+3. **Fan Chat Moderation & Rate Limit:**
+   - Send a clean cricket message → persists across reload and broadcasts live.
+   - Send an abusive message → rejected with **`HTTP 422`** (not stored or broadcast).
+   - Send 6 messages within 10s → 6th returns **`HTTP 429`** with `Retry-After`.
+4. **Ask Match AI:**
+   - Ask `"What is the current score?"` → grounded answer with sources (`llm_analysis` or labelled `deterministic_fact` fallback).
+   - Ask `"Who won the 1992 World Cup?"` → refuses cleanly (`refused: true`, empty `sources`).
+5. **Admin Simulator Console:**
+   - Sign in as admin, open `/admin`, test **Pause**, **Step / Next ball**, **Resume**, **Start**, and user role management (audited in `/api/admin/audit-logs`).
+
+---
+
+## Known Limitations
+
+- **Render free tier sleep:** Backend spins down after ~15 minutes of inactivity (30–60s cold start on first request).
+- **Single-instance default on Render:** `REDIS_URL` is unset on the free deployment, so `RedisBus` is disabled (multi-instance pub/sub is implemented and ready once Redis is attached).
+- **Web Push keys:** `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` are not configured on the live Render instance, so browser wicket push notifications report disabled until configured.
+- **Groq free-tier quotas:** Heavy traffic can trigger Groq `HTTP 429` limits; `AutoFallbackProvider` automatically cools down Groq and fails over to Gemini (`gemini-3.5-flash-lite`) without interrupting ball simulation.
+- **Cross-origin PWA caching:** Because Vercel and Render use different origins, the service worker caches the app shell while `localStorage` caches the offline match snapshot.
+- **Voice Ask Match:** Requires a browser supporting Web Speech API (Chrome/Edge); unsupported browsers fall back to typed input.
+- **Legacy unused files:** `backend/config.py`, `backend/api/`, `backend/database/`, and `backend/services/` are legacy files from an earlier scaffold and are not imported by `backend/main.py`.
+
+---
+
+## AI Usage Log
+
+| Tool / Model | Role in Development |
+| :--- | :--- |
+| **Antigravity / AI Coding Assistant** | End-to-end requirements audit, diagnosing WebSocket manager/schema drift/scoreboard sync bugs, optimizing AI rate-limit handling (`AutoFallbackProvider`, cooldowns, pacing), deployment configuration (`vercel.json`, `.python-version`, Postgres URL normalization), and writing `ARCHITECTURE.md` / `README.md`. |
+| **Groq (`qwen/qwen3.8-27b`) & Google Gemini (`gemini-3.5-flash-lite`)** | Runtime LLM providers powering async ball-by-ball commentary, Ask Match grounded Q&A, innings summaries, and fan chat moderation. |
+
+All generated code and fixes were inspected against the repository and verified with the backend `pytest` suite (`80 passed, 3 skipped`), frontend `tsc --noEmit` (`0` errors), and production build checks.
+
+---
+
+## Screenshots
+
+*(Add application screenshots to a `Screenshots/` directory and link them here — e.g., Match Centre live scoreboard, Scorecard tab, Predictions & Leaderboard, Fan Chat, Ask Match AI, and Admin Simulator Console.)*

@@ -157,7 +157,7 @@ Copy `backend/.env.example` → `backend/.env` and `frontend/.env.example` → `
 | `ADMIN_EMAILS` / `ADMIN_PASSWORD` | Bootstrap persistent admin account(s) | *(empty)* |
 | `DEMO_ADMIN_ENABLED` | Local/demo admin toggle (**refused in `production`**) | `false` |
 | `DEMO_ADMIN_EMAIL` / `DEMO_ADMIN_PASSWORD` | Local-only demo admin credentials | `demo-admin@krikbuzz.com` / `admin@krikbuzz.com` |
-| `PERMANENT_ADMIN_EMAIL` | Admin account protected from demotion by other admins | *(secret)* |
+| `PERMANENT_ADMIN_EMAIL` | Admin account protected from demotion by other admins | `superadmin@krikbuzz.com` |
 | `SIMULATOR_ENABLED` | Enable continuous live demo simulation | `true` |
 | `SIMULATOR_INTERVAL_SECONDS` | Ball interval (capped at `<= 3.0s`) | `2.5` |
 | `SIMULATOR_AUTO_RESTART` | Auto-restart demo match after completion | `true` |

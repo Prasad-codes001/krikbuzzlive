@@ -253,7 +253,6 @@ $env:CI="true"; npm run build   # Result: Compiled successfully (main.245d9f30.j
 - **Groq free-tier quotas:** Heavy traffic can trigger Groq `HTTP 429` limits; `AutoFallbackProvider` automatically cools down Groq and fails over to Gemini (`gemini-3.5-flash-lite`) without interrupting ball simulation.
 - **Cross-origin PWA caching:** Because Vercel and Render use different origins, the service worker caches the app shell while `localStorage` caches the offline match snapshot.
 - **Voice Ask Match:** Requires a browser supporting Web Speech API (Chrome/Edge); unsupported browsers fall back to typed input.
-- **Legacy unused files:** `backend/config.py`, `backend/api/`, `backend/database/`, and `backend/services/` are legacy files from an earlier scaffold and are not imported by `backend/main.py`.
 
 ---
 

@@ -281,20 +281,6 @@ All generated code and fixes were inspected against the repository and verified 
 
 ## Screenshots
 
-Save your UI screenshots inside the [`Screenshots/`](Screenshots/) folder using the filenames below so they render automatically here on GitHub:
-
-- **Matches Home:** `Screenshots/matches.png`
-- **Live Match Centre & Commentary:** `Screenshots/match-centre.png`
-- **Scorecard Tab:** `Screenshots/scorecard.png`
-- **Predictions & Leaderboard:** `Screenshots/predictions-leaderboard.png`
-- **Fan Chat (Moderation & Rate Limit):** `Screenshots/fan-chat.png`
-- **Ask Match AI (Grounded Q&A & Voice):** `Screenshots/ask-match-ai.png`
-- **Admin Simulator Console:** `Screenshots/admin-console.png`
-- **Mobile View:** `Screenshots/mobile-view.png`
-
-*(Uncomment each line below after placing the corresponding PNG file in `Screenshots/`.)*
-
-<!--
 ### Matches Home
 ![Matches Home](Screenshots/matches.png)
 
@@ -318,4 +304,3 @@ Save your UI screenshots inside the [`Screenshots/`](Screenshots/) folder using 
 
 ### Mobile View
 ![Mobile View](Screenshots/mobile-view.png)
--->

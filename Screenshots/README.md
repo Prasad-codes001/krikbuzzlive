@@ -1,6 +1,6 @@
 # Screenshots
 
-Place your Krikbuzz Live UI screenshots in this folder with these filenames:
+Krikbuzz Live UI screenshots displayed in the main [`README.md`](../README.md):
 
 - `matches.png` — Matches listing page (`API Online`, live `demo` match card)
 - `match-centre.png` — Live Match Centre scoreboard, `WS Live`, recent balls, commentary
@@ -10,5 +10,3 @@ Place your Krikbuzz Live UI screenshots in this folder with these filenames:
 - `ask-match-ai.png` — Grounded Ask Match AI answer & refusal example
 - `admin-console.png` — Admin Simulator Console & User Management
 - `mobile-view.png` — Responsive mobile layout with bottom navigation
-
-Then uncomment the image tags under `## Screenshots` in `../README.md`.

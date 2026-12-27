@@ -9,7 +9,7 @@ from app.config import settings
 
 logger = logging.getLogger("krikbuzz.database")
 
-DATABASE_URL = settings.DATABASE_URL
+DATABASE_URL = settings.normalized_database_url
 
 engine_kwargs: dict = {"echo": settings.DB_ECHO, "future": True}
 if DATABASE_URL.startswith("sqlite"):

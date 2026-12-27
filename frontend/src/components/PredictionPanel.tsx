@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ApiError, submitPrediction } from "../api/client";
 import { useAuth } from "../context/AuthContext";
@@ -36,15 +36,16 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
   const [history, setHistory] = useState<PredictionRecord[]>([]);
   const [lockedOvers, setLockedOvers] = useState<Set<number>>(new Set());
 
+  const currentInnings =
+    match.currentInnings ??
+    (match.innings.length > 0 ? match.innings[match.innings.length - 1].number : 1);
+
   // Derive target upcoming over from persisted ball state (1-indexed).
   // `over` is 0-based, so once the current innings has any delivery the next
   // open prediction target is `latest.over + 2`; if a new innings has not
   // started yet, predictions open at Over 1.
   const nextOver = useMemo(() => {
     if (balls.length > 0) {
-      const currentInnings =
-        match.currentInnings ??
-        (match.innings.length > 0 ? match.innings[match.innings.length - 1].number : 1);
       const currentBalls = balls.filter((b) => b.innings === currentInnings);
       if (currentBalls.length > 0) {
         const latest = currentBalls[currentBalls.length - 1];
@@ -61,13 +62,34 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
       }
     }
     return 1;
-  }, [balls, match.currentInnings, match.innings, match.overs]);
+  }, [balls, currentInnings, match.overs]);
 
   const [targetOver, setTargetOver] = useState<number>(nextOver);
+  const prevInningsRef = useRef<number>(currentInnings);
+  const prevStartTimeRef = useRef<string | undefined>(match.startTime);
 
   useEffect(() => {
+    const inningsChanged = prevInningsRef.current !== currentInnings;
+    const matchRestarted =
+      Boolean(match.startTime) &&
+      Boolean(prevStartTimeRef.current) &&
+      prevStartTimeRef.current !== match.startTime;
+    prevInningsRef.current = currentInnings;
+    if (match.startTime) prevStartTimeRef.current = match.startTime;
+
+    if (matchRestarted) {
+      setHistory([]);
+      if (user?.id) localStorage.removeItem(storageKey(match.id, user.id));
+    }
+    if (inningsChanged || matchRestarted) {
+      setLockedOvers(new Set());
+      setError(null);
+      setSuccessMsg(null);
+      setTargetOver(nextOver);
+      return;
+    }
     setTargetOver((cur) => (cur < nextOver ? nextOver : cur));
-  }, [nextOver]);
+  }, [nextOver, currentInnings, match.startTime]);
 
   // Load current user's submitted prediction history for this match
   useEffect(() => {
@@ -78,15 +100,25 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
     try {
       const raw = localStorage.getItem(storageKey(match.id, user.id));
       if (raw) {
-        const parsed = JSON.parse(raw) as PredictionRecord[];
-        if (Array.isArray(parsed)) setHistory(parsed);
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          setHistory(parsed as PredictionRecord[]);
+        } else if (parsed && typeof parsed === "object") {
+          const rec = parsed as { startTime?: string; items?: PredictionRecord[] };
+          if (match.startTime && rec.startTime && rec.startTime !== match.startTime) {
+            localStorage.removeItem(storageKey(match.id, user.id));
+            setHistory([]);
+          } else {
+            setHistory(Array.isArray(rec.items) ? rec.items : []);
+          }
+        }
       } else {
         setHistory([]);
       }
     } catch {
       setHistory([]);
     }
-  }, [match.id, user?.id]);
+  }, [match.id, match.startTime, user?.id]);
 
   // Merge live WebSocket prediction updates (lock/scored)
   useEffect(() => {
@@ -104,11 +136,14 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
       if (!changed) return prev;
       const next = Array.from(byOver.values()).sort((a, b) => b.over - a.over);
       if (user?.id) {
-        localStorage.setItem(storageKey(match.id, user.id), JSON.stringify(next));
+        localStorage.setItem(
+          storageKey(match.id, user.id),
+          JSON.stringify({ startTime: match.startTime, items: next })
+        );
       }
       return next;
     });
-  }, [livePredictions, match.id, user?.id]);
+  }, [livePredictions, match.id, match.startTime, user?.id]);
 
   const existingForOver = useMemo(
     () => history.find((h) => h.over === targetOver) || null,
@@ -117,6 +152,7 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
 
   const isLocked =
     match.status === "completed" ||
+    targetOver < nextOver ||
     lockedOvers.has(targetOver) ||
     existingForOver?.status === "locked" ||
     existingForOver?.status === "scored";
@@ -142,7 +178,10 @@ export const PredictionPanel: React.FC<PredictionPanelProps> = ({
           (a, b) => b.over - a.over
         );
         if (user?.id) {
-          localStorage.setItem(storageKey(match.id, user.id), JSON.stringify(next));
+          localStorage.setItem(
+            storageKey(match.id, user.id),
+            JSON.stringify({ startTime: match.startTime, items: next })
+          );
         }
         return next;
       });

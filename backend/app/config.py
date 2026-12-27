@@ -20,8 +20,9 @@ class Settings(BaseSettings):
     DB_ECHO: bool = False
     AUTO_CREATE_TABLES: bool = True
 
-    # CORS (comma separated origins)
+    # CORS (comma separated origins, plus optional regex for preview domains)
     ALLOWED_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    ALLOWED_ORIGIN_REGEX: str = ""
     ALLOWED_METHODS: str = "*"
     ALLOWED_HEADERS: str = "*"
 
@@ -57,22 +58,27 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = 2
     LLM_MAX_OUTPUT_TOKENS: int = 160
     LLM_TEMPERATURE: float = 0.2
+    LLM_RATE_LIMIT_COOLDOWN_SECONDS: float = 15.0
 
     GROQ_API_KEY: str = ""
     # Legacy alias present in some local .env files
     GROK_API_KEY: str = ""
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
-    GROQ_DEFAULT_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_DEFAULT_MODEL: str = "qwen/qwen3.8-27b"
 
     GEMINI_API_KEY: str = ""
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
-    GEMINI_DEFAULT_MODEL: str = "gemini-1.5-flash"
+    GEMINI_DEFAULT_MODEL: str = "gemini-3.5-flash-lite"
 
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
     OPENROUTER_DEFAULT_MODEL: str = "google/gemma-2-9b-it"
 
     AI_COMMENTARY_ENABLED: bool = True
+    AI_COMMENTARY_REQUIRE_VIEWERS: bool = True
+    AI_COMMENTARY_MIN_INTERVAL_SECONDS: float = 8.0
+    AI_COMMENTARY_KEY_EVENTS_ONLY: bool = False
+    AI_COMMENTARY_MAX_PENDING: int = 2
     AI_MODERATION_ENABLED: bool = True
     # Local development/demo only: if the real moderation provider is unavailable,
     # use a deterministic rule filter instead of returning 503. Never allowed in production.
@@ -101,6 +107,15 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
     )
+
+    @property
+    def normalized_database_url(self) -> str:
+        url = (self.DATABASE_URL or "").strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg2://" + url[len("postgres://"):]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg2://" + url[len("postgresql://"):]
+        return url
 
     @property
     def cors_origins(self) -> List[str]:

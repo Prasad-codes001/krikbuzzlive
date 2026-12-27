@@ -128,6 +128,8 @@ async def generate_innings_summary(match_id: str, innings: int) -> None:
             temperature=0.2,
             json_mode=True,
         )
+        provider_name = provider.name
+        model_name = provider.model
         try:
             parsed = extract_json_object(raw)
         except Exception as exc:

@@ -457,3 +457,192 @@ def test_ask_requires_grounded_facts_only_via_prompt(client):
     prompt = fake.calls[0]["user"]
     assert match["title"] in prompt
     assert match["teamA"]["name"] in prompt
+
+
+def test_auto_provider_falls_back_to_next_configured_provider(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "bad-groq-key")
+    monkeypatch.setattr(settings, "GROK_API_KEY", "")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "good-gemini-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+
+    async def fake_post_json(provider_name, url, headers, body, timeout):
+        if provider_name == "groq":
+            raise LLMRequestError("groq rejected request (HTTP 401)")
+        return {"candidates": [{"content": {"parts": [{"text": "Clean shot through cover."}]}}]}
+
+    monkeypatch.setattr(provider_module, "_post_json", fake_post_json)
+    provider = create_provider()
+    text = asyncio.run(provider.generate("sys", "user"))
+    assert text == "Clean shot through cover."
+    assert provider.name == "gemini"
+
+
+def test_rate_limit_cooldown_skips_cooled_provider_and_prevents_hammering(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "auto")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "groq-key")
+    monkeypatch.setattr(settings, "GROK_API_KEY", "")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+    monkeypatch.setattr(settings, "LLM_RATE_LIMIT_COOLDOWN_SECONDS", 20.0)
+    provider_module.clear_rate_limits()
+
+    calls = []
+
+    class RateLimitedResponse:
+        status_code = 429
+        headers = {"retry-after": "15"}
+
+    class OkGeminiResponse:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "Gemini line."}]}}]}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls.append(url)
+            if "groq.com" in url:
+                return RateLimitedResponse()
+            return OkGeminiResponse()
+
+    monkeypatch.setattr(provider_module.httpx, "AsyncClient", lambda timeout: FakeClient())
+    provider = create_provider()
+
+    first = asyncio.run(provider.generate("sys", "user", max_retries=0))
+    second = asyncio.run(provider.generate("sys", "user", max_retries=0))
+    assert first == "Gemini line."
+    assert second == "Gemini line."
+    # Groq was called only ONCE (429 put it in cooldown); the second request
+    # bypassed Groq completely and went straight to Gemini.
+    groq_calls = [u for u in calls if "groq.com" in u]
+    gemini_calls = [u for u in calls if "generativelanguage" in u]
+    assert len(groq_calls) == 1
+    assert len(gemini_calls) == 2
+    provider_module.clear_rate_limits()
+
+
+def test_commentary_pacing_skips_routine_bursts_and_prioritizes_key_events(client, monkeypatch):
+    from app.services.ai.commentary import reset_commentary_state
+
+    reset_commentary_state()
+    admin = admin_headers(client)
+    for _ in range(3):
+        client.post("/api/matches/demo/simulate", json={"action": "step"}, headers=admin)
+
+    from app.models import Ball
+    # Force ball 2 to be routine (1 run) and ball 3 to be a wicket key event.
+    db = SessionLocal()
+    try:
+        balls = (
+            db.query(Ball)
+            .filter_by(match_id="demo")
+            .order_by(Ball.seq.asc())
+            .all()
+        )
+        balls[0].runs = 1
+        balls[0].is_wicket = False
+        balls[0].ball_number = 1
+        balls[1].runs = 0
+        balls[1].is_wicket = False
+        balls[1].ball_number = 2
+        balls[2].runs = 0
+        balls[2].is_wicket = True
+        balls[2].ball_number = 3
+        db.commit()
+    finally:
+        db.close()
+
+    fake = RecordingProvider("Key commentary.")
+    set_provider_override(fake)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_MIN_INTERVAL_SECONDS", 30.0)
+    try:
+        asyncio.run(generate_ball_commentary("demo", 1))
+        # Ball 2 is routine within 30s -> skipped without calling LLM
+        asyncio.run(generate_ball_commentary("demo", 2))
+        assert len(fake.calls) == 1
+
+        # Wait >1s burst floor and test key event (ball 3 is a wicket) -> runs!
+        time.sleep(1.05)
+        asyncio.run(generate_ball_commentary("demo", 3))
+        assert len(fake.calls) == 2
+    finally:
+        reset_commentary_state()
+        set_provider_override(None)
+
+
+def test_commentary_never_blocks_simulator_or_ws_delivery(client, monkeypatch):
+    from app.services.ai.commentary import reset_commentary_state
+
+    reset_commentary_state()
+    admin = admin_headers(client)
+
+    class SlowProvider(LLMProvider):
+        name = "slow"
+        model = "slow-model"
+
+        async def generate(self, system_prompt, user_prompt, **kwargs):
+            await asyncio.sleep(0.6)
+            return "Delayed AI line."
+
+    set_provider_override(SlowProvider())
+    monkeypatch.setattr(settings, "AI_COMMENTARY_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_MIN_INTERVAL_SECONDS", 0.0)
+    try:
+        with client.websocket_connect("/ws?matchId=demo&since=0") as ws:
+            snap = ws.receive_json()
+            assert snap["type"] == "match"
+
+            t0 = time.monotonic()
+            res = client.post(
+                "/api/matches/demo/simulate", json={"action": "step"}, headers=admin
+            )
+            elapsed = time.monotonic() - t0
+            assert res.status_code == 200
+            # Ball simulation returned well before the 0.6s LLM call completed.
+            assert elapsed < 0.45
+
+            ev = ws.receive_json()
+            assert ev["type"] == "ball"
+            assert ev["seq"] == 1
+
+            # Wait for the async commentary event to arrive afterwards.
+            got_commentary = False
+            for _ in range(10):
+                msg = ws.receive_json()
+                if msg.get("type") == "commentary" and msg.get("seq") == 1:
+                    got_commentary = True
+                    assert msg["ball"]["commentary"] == "Delayed AI line."
+                    break
+            assert got_commentary
+    finally:
+        reset_commentary_state()
+        set_provider_override(None)
+
+
+def test_idle_loop_skips_commentary_when_no_ws_viewers(client, monkeypatch):
+    from app.services.ai.commentary import reset_commentary_state
+    from app.services.simulator import simulator
+
+    reset_commentary_state()
+    fake = RecordingProvider("Viewer-gated commentary.")
+    set_provider_override(fake)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_ENABLED", True)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_REQUIRE_VIEWERS", True)
+    monkeypatch.setattr(settings, "AI_COMMENTARY_MIN_INTERVAL_SECONDS", 0.0)
+    try:
+        res = asyncio.run(simulator.produce_ball("demo", from_loop=True))
+        assert res["skipped"] is False
+        asyncio.run(simulator.wait_background())
+        assert len(fake.calls) == 0
+    finally:
+        reset_commentary_state()
+        set_provider_override(None)

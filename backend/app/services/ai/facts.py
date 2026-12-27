@@ -136,38 +136,33 @@ def build_ball_facts(db: Session, match_id: str, seq: int) -> Optional[dict]:
         return None
     from app.cricket import classify_delivery
 
-    kind, badge = classify_delivery(
+    kind, _ = classify_delivery(
         ball.runs, ball.extras, bool(ball.is_wicket), ball.extra_type
     )
+    ball_facts = {
+        "innings": ball.innings,
+        "over": f"{ball.over_number}.{ball.ball_number}",
+        "batter": ball.batter,
+        "bowler": ball.bowler,
+        "runsOffBat": ball.runs,
+        "scoreAfter": f"{ball.total_runs}/{ball.total_wickets}",
+        "kind": kind,
+    }
+    if ball.non_striker:
+        ball_facts["nonStriker"] = ball.non_striker
+    if ball.extras:
+        ball_facts["extras"] = ball.extras
+    if ball.extra_type:
+        ball_facts["extraType"] = ball.extra_type
+    if ball.is_wicket:
+        ball_facts["isWicket"] = True
+        if ball.wicket_type:
+            ball_facts["wicketType"] = ball.wicket_type
+        if ball.dismissed_batter:
+            ball_facts["dismissedBatter"] = ball.dismissed_batter
     return {
-        "match": {
-            "id": match.id,
-            "title": match.title,
-            "teamA": match.team_a_name,
-            "teamB": match.team_b_name,
-            "format": match.format,
-            "maxOvers": match.max_overs,
-        },
-        "ball": {
-            "seq": ball.seq,
-            "innings": ball.innings,
-            "over": f"{ball.over_number}.{ball.ball_number}",
-            "batter": ball.batter,
-            "nonStriker": ball.non_striker,
-            "bowler": ball.bowler,
-            "runsOffBat": ball.runs,
-            "extras": ball.extras,
-            "extraType": ball.extra_type,
-            "isLegal": ball.is_legal,
-            "isWicket": ball.is_wicket,
-            "wicketType": ball.wicket_type,
-            "dismissedBatter": ball.dismissed_batter,
-            "scoreAfter": f"{ball.total_runs}/{ball.total_wickets}",
-            "totalRuns": ball.total_runs,
-            "totalWickets": ball.total_wickets,
-            "kind": kind,
-            "badge": badge,
-        },
+        "match": f"{match.team_a_name} vs {match.team_b_name}",
+        "ball": ball_facts,
     }
 
 

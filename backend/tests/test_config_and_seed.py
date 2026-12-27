@@ -94,6 +94,21 @@ def test_runtime_validation_for_production_and_demo():
         Settings(APP_ENV="staging").validate_runtime()
 
 
+def test_normalized_database_url_handles_render_postgres_schemes():
+    assert (
+        Settings(DATABASE_URL="postgres://u:p@host:5432/db").normalized_database_url
+        == "postgresql+psycopg2://u:p@host:5432/db"
+    )
+    assert (
+        Settings(DATABASE_URL="postgresql://u:p@host:5432/db").normalized_database_url
+        == "postgresql+psycopg2://u:p@host:5432/db"
+    )
+    assert (
+        Settings(DATABASE_URL="sqlite:///./krikbuzz.db").normalized_database_url
+        == "sqlite:///./krikbuzz.db"
+    )
+
+
 def test_demo_admin_provisioning_is_explicit_idempotent_and_non_destructive(client, monkeypatch):
     monkeypatch.setattr(settings, "APP_ENV", "development")
     monkeypatch.setattr(settings, "ADMIN_EMAILS", "")

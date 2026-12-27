@@ -106,7 +106,12 @@ export function useMatchStream({
   const commitBalls = useCallback((incoming: BallEvent[]) => {
     if (incoming.length === 0) return;
     setBalls((prev) => {
-      const merged = mergeSortedBalls(prev, incoming);
+      // If innings moved backwards (e.g. demo match restarted from Innings 2 to Innings 1),
+      // discard the stale balls from the previous match cycle.
+      const prevMaxInnings = prev.reduce((max, b) => Math.max(max, b.innings), 0);
+      const minIncomingInnings = incoming.reduce((min, b) => Math.min(min, b.innings), Infinity);
+      const base = minIncomingInnings < prevMaxInnings ? [] : prev;
+      const merged = mergeSortedBalls(base, incoming);
       const maxSeq = merged.length > 0 ? merged[merged.length - 1].seq : lastSeqRef.current;
       if (maxSeq > lastSeqRef.current) {
         lastSeqRef.current = maxSeq;
@@ -115,6 +120,27 @@ export function useMatchStream({
       return merged;
     });
     setLastEventAt(new Date().toISOString());
+  }, []);
+
+  const applyFullHistory = useCallback((serverBalls: BallEvent[], serverMatch?: MatchSummary | null) => {
+    const serverLastSeq = serverMatch?.lastSeq ?? 0;
+    const maxServerBallSeq = serverBalls.length > 0 ? serverBalls[serverBalls.length - 1].seq : 0;
+    const authoritativeCutoff = Math.max(serverLastSeq, maxServerBallSeq);
+
+    setBalls((prev) => {
+      // Keep only live WS balls strictly newer than the authoritative snapshot
+      // so stale/deleted balls from a previous match cycle never linger.
+      const newerLive = prev.filter((b) => b.seq > authoritativeCutoff);
+      return mergeSortedBalls(serverBalls, newerLive);
+    });
+
+    if (authoritativeCutoff > lastSeqRef.current) {
+      lastSeqRef.current = authoritativeCutoff;
+      setLastSeq(authoritativeCutoff);
+    }
+    if (serverBalls.length > 0) {
+      setLastEventAt(new Date().toISOString());
+    }
   }, []);
 
   const mergeChat = useCallback((incoming: ChatMessage[]) => {
@@ -152,8 +178,30 @@ export function useMatchStream({
     try {
       const data = await fetchMatchBalls(matchId, lastSeqRef.current);
       if (unmountedRef.current) return;
+      const isResetSnapshot = Boolean(
+        data.match &&
+        data.match.status === "live" &&
+        data.match.currentInnings === 1 &&
+        (data.match.runs ?? 0) === 0 &&
+        (data.match.wickets ?? 0) === 0 &&
+        (!data.match.overs || data.match.overs === "0.0")
+      );
+      if (isResetSnapshot) {
+        const full = await fetchMatchBalls(matchId, 0);
+        if (unmountedRef.current) return;
+        applyFullHistory(full.balls, full.match);
+        if (full.match) setLiveMatch(full.match);
+        if (full.innings) setLiveInnings(full.innings);
+        return;
+      }
       if (data.balls.length > 0) commitBalls(data.balls);
-      if (data.match) setLiveMatch(data.match);
+      if (data.match) {
+        setLiveMatch(data.match);
+        if (data.match.lastSeq > lastSeqRef.current) {
+          lastSeqRef.current = data.match.lastSeq;
+          setLastSeq(data.match.lastSeq);
+        }
+      }
       if (data.innings && data.innings.length > 0) setLiveInnings(data.innings);
     } catch (err) {
       if (unmountedRef.current) return;
@@ -161,7 +209,7 @@ export function useMatchStream({
     } finally {
       if (!unmountedRef.current) setLoadingHistory(false);
     }
-  }, [matchId, enabled, commitBalls]);
+  }, [matchId, enabled, commitBalls, applyFullHistory]);
 
   const handleWsPayload = useCallback(
     (rawData: string) => {
@@ -238,7 +286,25 @@ export function useMatchStream({
       if (type === "match" || type === "match_update" || type === "snapshot") {
         const matchCandidate = msg.match ?? msg.data ?? msg;
         const m = normalizeMatch(matchCandidate);
-        if (m) setLiveMatch(m);
+        if (m) {
+          const isFreshReset =
+            m.status === "live" &&
+            m.currentInnings === 1 &&
+            (m.runs ?? 0) === 0 &&
+            (m.wickets ?? 0) === 0 &&
+            (!m.overs || m.overs === "0.0") &&
+            !Array.isArray(msg.balls);
+          if (isFreshReset) {
+            const cutoff = m.lastSeq ?? lastSeqRef.current;
+            setBalls((prev) => prev.filter((b) => b.seq > cutoff));
+            setLivePredictions([]);
+          }
+          if (m.lastSeq > lastSeqRef.current) {
+            lastSeqRef.current = m.lastSeq;
+            setLastSeq(m.lastSeq);
+          }
+          setLiveMatch(m);
+        }
         const rawInnings = Array.isArray(msg.innings)
           ? msg.innings
           : msg.scorecard && typeof msg.scorecard === "object" && Array.isArray((msg.scorecard as Record<string, unknown>).innings)
@@ -246,6 +312,8 @@ export function useMatchStream({
             : null;
         if (rawInnings) {
           setLiveInnings(rawInnings.map((i, idx) => normalizeInnings(i, idx + 1)).filter((x): x is InningsSummary => Boolean(x)));
+        } else if (m && m.innings.length > 0) {
+          setLiveInnings(m.innings);
         }
         if (Array.isArray(msg.balls)) {
           const list = msg.balls.map((b) => normalizeBall(b, matchId)).filter((x): x is BallEvent => Boolean(x));
@@ -269,7 +337,10 @@ export function useMatchStream({
       }
       if (msg.match) {
         const m = normalizeMatch(msg.match);
-        if (m) setLiveMatch(m);
+        if (m) {
+          setLiveMatch(m);
+          if (m.innings.length > 0) setLiveInnings(m.innings);
+        }
       }
     },
     [matchId, commitBalls, mergeChat, refreshHistory]
@@ -402,7 +473,7 @@ export function useMatchStream({
     fetchMatchBalls(matchId, 0)
       .then((data) => {
         if (cancelled || unmountedRef.current) return;
-        if (data.balls.length > 0) commitBalls(data.balls);
+        applyFullHistory(data.balls, data.match);
         if (data.match) setLiveMatch(data.match);
         if (data.innings && data.innings.length > 0) setLiveInnings(data.innings);
       })
@@ -430,7 +501,7 @@ export function useMatchStream({
         wsRef.current = null;
       }
     };
-  }, [matchId, enabled, initialSeq, commitBalls, connectWs, mergeChat]);
+  }, [matchId, enabled, initialSeq, commitBalls, applyFullHistory, connectWs, mergeChat]);
 
   return {
     balls,

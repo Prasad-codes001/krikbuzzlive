@@ -133,7 +133,6 @@ class Prediction(Base):
     match_id = Column(String(64), ForeignKey("matches.id", ondelete="CASCADE"), nullable=False, index=True)
     innings = Column(Integer, nullable=False, default=1)
     over_number = Column(Integer, nullable=False)
-    predicted_over = Column(Integer, nullable=True, comment="The over this prediction is for")
     bucket = Column(String(8), nullable=False)
     status = Column(String(16), nullable=False, default="open", index=True)
     actual_runs = Column(Integer, nullable=True)

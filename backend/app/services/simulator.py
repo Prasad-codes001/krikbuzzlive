@@ -40,6 +40,8 @@ def reset_match_state_in_db(db, match: Match) -> None:
     db.query(AICommentary).filter(AICommentary.match_id == match.id).delete(synchronize_session=False)
     db.query(InningsSummary).filter(InningsSummary.match_id == match.id).delete(synchronize_session=False)
     squad_a = list(match.squad_a or [])
+    now = _now()
+    match.start_time = now
     match.current_innings = 1
     match.target = None
     match.striker = squad_a[0] if squad_a else None
@@ -51,7 +53,7 @@ def reset_match_state_in_db(db, match: Match) -> None:
     match.result = None
     match.status_text = None
     match.simulator_state = "running"
-    match.updated_at = _now()
+    match.updated_at = now
 
 
 class SimulatorService:
@@ -318,10 +320,14 @@ class SimulatorService:
         *,
         allow_paused: bool = False,
         seed: Optional[int] = None,
+        from_loop: bool = False,
     ) -> dict:
         async with self._match_lock(match_id):
             return await self._produce_ball_unlocked(
-                match_id, allow_paused=allow_paused, seed=seed
+                match_id,
+                allow_paused=allow_paused,
+                seed=seed,
+                from_loop=from_loop,
             )
 
     async def _produce_ball_unlocked(
@@ -330,6 +336,7 @@ class SimulatorService:
         *,
         allow_paused: bool = False,
         seed: Optional[int] = None,
+        from_loop: bool = False,
     ) -> dict:
         rng = random.Random(seed) if seed is not None else self._rng
         result = None
@@ -362,7 +369,13 @@ class SimulatorService:
             await manager.publish(match_id, event)
 
         if settings.AI_COMMENTARY_ENABLED:
-            self._spawn_background(generate_ball_commentary(match_id, seq))
+            skip_idle = (
+                from_loop
+                and settings.AI_COMMENTARY_REQUIRE_VIEWERS
+                and manager.connection_count(match_id) == 0
+            )
+            if not skip_idle:
+                self._spawn_background(generate_ball_commentary(match_id, seq))
         if result["ball"].get("isWicket"):
             self._spawn_background(send_wicket_pushes(match_id, result["ball"]))
         if result.get("innings_ended") and result.get("ended_innings"):
@@ -407,7 +420,7 @@ class SimulatorService:
             if self._stopping:
                 return
             try:
-                result = await self.produce_ball(match_id)
+                result = await self.produce_ball(match_id, from_loop=True)
             except Exception as exc:
                 logger.warning("Simulator loop error for %s: %s", match_id, type(exc).__name__)
                 await asyncio.sleep(1.0)
